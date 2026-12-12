@@ -2,7 +2,7 @@
 
 BDG（Beat Data Generator）配套导出插件不再放在本仓库内，源码、Issue 和发布由组织仓库维护：
 
-- 插件仓库：<https://github.com/beat-data-generator/bdg_plugin_adofai_layout_ai>
+- 插件仓库：<https://github.com/HTTPCL/bdg_plugin_adofai_layout_ai>
 
 本仓库负责插件依赖的 Python 后端命令：
 
