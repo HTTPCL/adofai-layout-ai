@@ -1,0 +1,1317 @@
+# Development notes (historical)
+
+This is the original, detailed English README retained as a historical research
+log. Its measurements describe particular local datasets, model checkpoints,
+charts and experiments; they are not universal guarantees or a release
+benchmark. The current Chinese project overview is in the repository root
+`README.md`. For the current architecture and extension assessment, see
+`docs/ARCHITECTURE.zh-CN.md` and `docs/PLUGIN_DESIGN.zh-CN.md`.
+
+---
+
+# ADOFAI Layout AI
+
+Aesthetic-first layout workbench for A Dance of Fire and Ice.
+
+This is not a `timestamps -> file` converter. The converter is the easy part.
+The workbench makes the hard part visible and testable:
+
+- parse an existing `.adofai` chart;
+- reconstruct track shape, effective BPM curve and timing;
+- measure shape readability, symmetry, self-intersection, speed smoothness and
+  variation;
+- generate candidate direction sequences from timestamps;
+- preview candidates before exporting.
+
+## Why a script is not enough
+
+For a fixed timestamp sequence, the turn magnitude can be changed by `SetSpeed`
+multipliers, and the turn direction can be changed by the sign sequence / `Twirl`.
+That gives a large design space. A script can convert one chosen sequence into a
+file. It cannot decide which of the many feasible sequences is readable,
+symmetric, musically phrased and comfortable to play. That ranking is the
+AI/optimisation part.
+
+## Setup
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --proxy= -e .
+
+# Optional: MCP server
+.\.venv\Scripts\python.exe -m pip install --proxy= mcp
+```
+
+If PyPI is slow, add `-i https://pypi.tuna.tsinghua.edu.cn/simple`.
+
+## Current demo
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli demo
+```
+
+The demo writes two charts from the same 18 intervals (400 ms each):
+
+| chart | shape | flow | variation | overall |
+|---|---:|---:|---:|---:|
+| rosette | 0.991 | 1.000 | 0.000 | 0.845 |
+| random | 0.719 | 0.750 | 0.976 | 0.765 |
+
+The rosette is closed, 6-fold symmetric and has no self-intersections. The
+random one is more varied but knots twice and needs 12 speed changes. The scores
+are **proxies**, not a trained taste model. They exist to be calibrated against
+your reference charts.
+
+## Commands
+
+```powershell
+# Analyze any chart
+.\.venv\Scripts\python.exe -m adofai_layout.cli analyze path\to\chart.adofai
+
+# Generate from timestamps (milliseconds, strictly increasing)
+.\.venv\Scripts\python.exe -m adofai_layout.cli generate `
+  --timestamps examples\timestamps_400ms.json `
+  --bpm 100 --pattern rosette --out output\rosette.adofai
+```
+
+## Local archive import and effect stripping
+
+This repository does **not** download from TUF. `tuforums.com/robots.txt`
+declares `ai-train=no`, so bulk collection for model training is out of scope.
+Use it only for files you already have the right to use: your own charts, charts
+with explicit permission, or local archives you legitimately hold.
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli import-archive `
+  --root downloads `
+  --out data\good `
+  --manifest data\import_manifest.jsonl
+```
+
+It extracts `.adofai` from local `.zip` files (and accepts loose `.adofai`),
+removes visual actions/decorations, clears media fields, and **verifies that
+timing is unchanged**. If removing an effect would change timing, it saves the
+original and records the reason instead of silently altering gameplay.
+
+The effect list is cross-checked against ADOFAI-TOOLS
+(`AchryFI/ADOFAI-TOOLS`, GPL-3.0). No code is copied; the event names are used as
+a public ADOFAI event classification.
+
+## Curate the imported folder
+
+One downloaded zip often contains several saves of the same level
+(`level.adofai`, `backup.adofai`, `noeffect.adofai`, `bg only.adofai`). Training
+on all of them weights those songs several times over, so curate groups files by
+layout fingerprint (angle sequence + base BPM), keeps the most canonical save and
+moves the rest to `data/rejected/` (moved, never deleted). Charts shorter than
+`--min-tiles` are moved aside too: a 10-tile easter egg teaches nothing about
+layout.
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli curate `
+  --root data\good `
+  --rejected data\rejected `
+  --manifest data\curated_manifest.jsonl `
+  --min-tiles 64 `
+  --dry-run
+```
+
+Drop `--dry-run` to apply. The import step is idempotent: re-running it skips
+files whose content is already present.
+
+## Curated positives -> taste model
+
+The intended workflow is implicit: you do not need to explain why a chart is
+good. Put 1000+ charts you consider good under `data/good/`, curate them, then:
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli ingest --root data\good --out data\good_manifest.jsonl
+.\.venv\Scripts\python.exe -m adofai_layout.cli train `
+  --positives-manifest data\good_manifest.jsonl `
+  --dataset data\training.jsonl `
+  --out models\taste.json `
+  --negatives 3
+```
+
+Negative examples are generated by keeping the original timestamps and
+destroying the layout (random signs, shuffled motifs, perturbed angles). The
+first model is a linear discriminator over handcrafted features; it is a
+baseline to validate the feature set before a sequence/image model.
+
+Personal calibration is a blind A/B page:
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli ab `
+  --manifest data\good_manifest.jsonl `
+  --out output\ab `
+  --pairs 60
+```
+
+Open `output\ab\index.html`, choose left/right/tie/skip, then export
+`ab_choices.json` into `data\`. The page shows shape only: no names, scores,
+metrics or BPM, so the choice is not biased by the scorer. Each panel is a
+fixed-length section (default 280 tiles) of a chart, rotated to its principal
+axis: a 5000-tile level fitted whole collapses into an unreadable needle.
+
+Choices persist in `localStorage`, so the task can be split across sessions.
+Keys: `A`/`←` left, `B`/`→` right, `T` tie, `S` skip, `Backspace` undo.
+
+Then fold those choices into the prior:
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli personalize `
+  --choices data\ab_choices.json `
+  --manifest data\good_manifest.jsonl `
+  --base models\taste.json `
+  --out models\taste_personal.json
+```
+
+`personalize` trains a Bradley-Terry model warm-started from the community
+prior, prints leave-one-out accuracy on your choices, and lists which features
+your taste pushed up or down. Do not read the community model's `test_auc` as a
+taste score: it separates charts from deliberately destroyed layouts, so 1.0
+only means the features can detect damage.
+
+### One model, not one lucky seed
+
+The same dataset trained with the same code and three different seeds can give
+three very different fits - but on this corpus that only happens while the fit
+is still far from converged. The first 1111 runs used 400 epochs at a learning
+rate of 0.08 and landed at train AUC 0.86 with the hardest negative at 0.56.
+More epochs at that step size barely moved it (1500 epochs: 0.64), which was
+read at the time as "training is not the lever". That was wrong: the step size
+was the lever. On 1685 charts:
+
+| epochs / lr | train AUC | test AUC | block_shuffle |
+|---|---|---|---|
+| 400 / 0.08 | 0.8613 | 0.8548 | 0.6008 |
+| 2000 / 0.15 | 0.9342 | 0.9311 | 0.8214 |
+| 8000 / 0.15 | 0.9518 | 0.9494 | 0.8810 |
+| 20000 / 0.25 | 0.9534 | 0.9512 | 0.8866 |
+| seed 11, 20000 / 0.25 | 0.9573 | 0.9548 | 0.8986 |
+| seed 12, 20000 / 0.25 | 0.9565 | 0.9602 | 0.9004 |
+
+Two lessons follow. A seed comparison is only meaningful at convergence - three
+underfit fits disagree by 0.34 AUC on the hard negatives and say nothing about
+the data. And an ensemble still helps even when the members agree, because it
+costs nothing:
+
+```
+logit_k = x . (w_k/s_k) - (m_k/s_k) . w_k + b_k
+mean_k logit_k = x . mean(w_k/s_k) + mean(b_k - (m_k/s_k).w_k)
+```
+
+The mean of linear models is itself linear, so the ensemble collapses exactly
+into the existing file format (`mean` becomes 0, `std` becomes 1) and inference
+stays one dot product. `scripts/integrate_seeds.py` measures every member and
+every grouping on one fixed split, then writes `models/taste_ensemble.json`
+plus `models/seeds/registry.json`:
+
+| grouping | members | test AUC | hardest negative |
+|---|---|---|---|
+| 768 seeds + gpu run | 4 | 0.9659 | **0.9322** |
+| 768 seeds | 3 | 0.9667 | 0.9310 |
+| 1685 + 768 | 7 | 0.9650 | 0.9210 |
+| everything | 12 | 0.9625 | 0.9100 |
+| 1685 seeds | 3 | 0.9545 | 0.8952 |
+| 1111 seeds | 4 | 0.9366 | 0.8297 |
+
+All rows are measured on `data/training1685.jsonl` with the same 20% group split,
+while the members were trained on different corpora - so the 768 runs have seen
+about half of these positives before, and their 0.93 is not a clean
+generalisation number. On the 126 held-out charts that no 768 or 1111 model ever
+trained on, the ranking holds anyway: 0.896 for the 768 seed against 0.874 for
+the 1685 seed. Tripling the corpus did not move the proxy, which is the honest
+result - the ceiling is the global-statistics feature set, not the amount of data.
+
+So the default stays with the 768 ensemble; the model trained on the full corpus
+is kept as `models/taste_ensemble_1685.json` for comparison, and
+`models/seeds/registry.json` records every grouping and why it ranked where it
+did.
+
+Averaging *everything* is worse than averaging the healthy runs (0.9322 vs
+0.9100): the three broken 1111 fits drag the mean logit down, and a mean cannot
+outvote them. Deduplication is part of the same lesson - two files on disk are
+the same fit saved twice, and counting both would give that predictor double
+weight.
+
+The ensemble is not only better separated, it also ranks generated candidates
+the way the members vote: agreement with the members' consensus ordering is
+0.98 against 0.88 for the 3-seed average. That is the number that matters,
+because the refinement pass only ever compares two layouts of the same chart.
+
+`--members` accepts globs, so re-running the registry after a new training batch
+is one command:
+
+```
+python scripts/integrate_seeds.py --dataset data/training1685.jsonl
+```
+
+### Order features: the ceiling was the feature set
+
+Every feature above is a global statistic - a histogram, a symmetry score, a
+density. A chart whose 3-6 tile blocks are shuffled keeps all of them, which is
+why the hardest negative (block_shuffle) sat at 0.90 no matter how much corpus
+was added. `ORDER_FEATURES` describes the *sequence* instead:
+
+| feature | what a shuffle does to it |
+|---|---|
+| `repeat16_rate` | repeated 16-tile motifs vanish (1.0 -> 0.0 on a synthetic motif) |
+| `turn_jump_mean` | seams between relocated blocks raise the average turn change |
+| `turn_jump_sharp_rate` | the same seams produce isolated >90 degree flips |
+| `bend_run_mean` | same-direction bend runs grow or fragment |
+| `turn_bigram_entropy` | the (magnitude, side) bigram distribution flattens |
+| `turn_switch_rate` | left/right alternation rate drifts |
+| `straight_run_mean` | straight phrase lengths stop matching the rhythm |
+
+Trained with `--feature-set order` on the same 1685 charts and the same
+negatives, one seed moves block_shuffle from **0.6008 to 0.9894** (held-out
+0.9902), and the three seeds agree at 0.989/0.988/0.991. The ensemble becomes
+`models/taste_ensemble.json` with a held-out AUC of 0.9918 overall.
+
+Two consequences worth knowing:
+
+- **Scores saturate.** A converged model puts good layouts at 0.99, where the
+  sigmoid's derivative is nearly zero: a flip that removes self-intersections
+  changes the probability by 0.001 and looks like noise, so refinement rejected
+  every improvement. All comparisons now happen on the logit
+  (`train.score_logit`); the reported score is still a probability.
+- **The model has no upper bound on repetition.** `repeat16_rate` carries the
+  largest weight (+6.45), and a linear model cannot express "repetition is good
+  until it becomes a knot". Driven by the score alone the generator coils the
+  chart tighter (spread 1.68 -> 0.93, crossings 14 -> 37 per 1000). `--min-spread`
+  exists as an optional floor, but the corpus p25 (2.0) is above what this
+  generator produces at all (1.0-1.7), so the useful version is a
+  generator-relative floor, not a corpus one - it is off by default.
+
+## What the model can and cannot judge
+
+Training defaults to `--feature-set shape`. Both sets exclude the speed/twirl
+encoding (`bpm_*`, `speed_change_*`, `max_multiplier_jump_log2`, `twirl_count`).
+Reason, measured on this corpus: rebuilding a chart from turn magnitudes emits a
+per-tile `SetSpeed` curve that differs from the original, so a model trained on
+the full feature set learned the generator's encoding instead of the layout —
+`bpm_min` and `twirl_count` picked up large weights that only reflected how the
+negative examples were constructed. Geometry-only keeps the contrastive signal
+in the shape where it belongs.
+
+Two of the geometry features are still suspect. `closure_error` is supposed to
+mean "the track never returns to its start", and `log_compactness` "sprawling",
+yet a scorer trained on synthetic negatives gives both a **positive** weight: a
+random turn sequence curls into a tight loop near the origin, so the model
+learns "closed = bad, dense = bad". A counterfactual on one refined chart was
+blunt about the cost: of a `+0.807` score gain, removing just those two weights
+left `+0.029`. Most of that "improvement" was the artifact, not the layout.
+
+`--feature-set shape` (the default for `refine`) drops `closure_error` and
+`log_compactness` and keeps crossings, symmetry, straight runs and angle mix.
+`--feature-set geometry` keeps the two artifact features and is useful only for
+diagnosing them; `--feature-set all` additionally re-admits the speed encoding.
+
+Per-variant AUC with `--negatives 5`:
+
+| negative kind | geometry (19 feat., 330) | geometry (650) | shape (650) | shape (768) |
+|---|---:|---:|---:|---:|
+| `random` | 0.999 | 0.992 | 0.986 | 0.986 |
+| `perturb` | 0.999 | 0.992 | 0.981 | 0.984 |
+| `block_shuffle` | 0.982 | 0.985 | 0.958 | 0.956 |
+| `subtle_flip` | 0.944 | 0.953 | 0.887 | 0.906 |
+| `subtle_jitter` | 0.832 | 0.832 | 0.712 | **0.720** |
+
+Only the last two are informative: the others are so destructive that any
+sensible shape statistic separates them. Three things worth stating plainly:
+
+- Growing the corpus 330 → 650 → 768 moved the hardest variant by `+0.0005` then
+  `+0.008`. The bottleneck is the negative generator and the feature set, not
+  data volume.
+- Dropping the two artifact features costs about `0.12` AUC on `subtle_jitter`,
+  which means a visible share of the old model's discrimination came from the
+  shortcut. The lower number is the more trustworthy one.
+- With those features gone, the weights finally read like a design rule rather
+  than a tell: `self_intersection_count -2.35`, `straight_ratio +1.13`,
+  `hist_0_30 -0.65`, `symmetry_score +0.26`. Crossings are the dominant penalty,
+  which is what a player would say out loud.
+
+## GPU acceleration
+
+The scorer is 15 features on a few thousand rows — a GPU there is meaningless.
+Profiling said the cost was elsewhere: 94% of feature extraction went into the
+self-intersection scan (O(n²) over a 400-point sample) and the 8-way symmetry
+search. Both are batched on CUDA (RTX 5060 Laptop, 8 GB, sm_120), with these
+measured results:
+
+| operation | CPU (numpy) | GPU batch | speedup |
+|---|---:|---:|---:|
+| self-intersections, 200 charts | 13.9 ms/chart | 0.58 ms/chart (chunk 8) | 24× |
+| symmetry score, 150 charts | 7.3 ms/chart | 0.53 ms/chart (chunk 16) | 14× |
+| `extract_features`, 300 charts | 39.0 ms/chart | 19.0 ms/chart | 2.1× |
+| `ingest` 768 charts (end to end) | 35.2 s | 22.5 s | 1.6× |
+| `train` 768 charts + 5 negatives (end to end) | 5 min 21 s | 4 min 00 s | 1.3× |
+
+The end-to-end gain is much smaller than the kernel gain, and that is the honest
+number: after batching the two kernels, the remaining time is chart construction
+(pure Python, sequential by nature), parsing and hashing. Batching is required —
+a single 400-point chart is far too small to pay for a kernel launch, so the GPU
+only wins when many charts travel together.
+
+Correctness is enforced, not assumed. The first GPU version was wrong in three
+ways that only a diff against the CPU reference exposed: an unused `j >= i + 2`
+mask (so neighbouring segments counted as crossings), padding with the last point
+(creating degenerate segments), and float32 coordinates against an `eps` of
+1e-9. After the fixes: **0 mismatches** across 300 charts on line-segment counts,
+symmetry kind/order/score and all 15 features; a regression test now fails if
+that ever drifts. Two tie-breaks had to be made deterministic as well — CUDA's
+`argmax` does not have to return the lowest index, and a perfectly 8-fold
+symmetric shape also scores as 2-fold, so ties now resolve to the higher order on
+both paths.
+
+`backend_report()` returns which path ran and the last GPU failure, so a silent
+fallback to numpy cannot look like a fast run.
+
+## Changing left/right without changing rhythm
+
+ADOFAI derives a tile's travelled rotation from absolute headings:
+
+```
+rotation = 180 - (angle[i] - angle[i-1])      twirl off
+rotation = 180 + (angle[i] - angle[i-1])      twirl on
+```
+
+One direction therefore costs `x` degrees of travel and the other `360 - x`, so
+flipping a *single* tile would change its duration. But flipping a **range** of
+tiles while toggling `Twirl` at both ends cancels exactly:
+
+```
+delta -> -delta,  twirl -> not twirl   ⇒   identical rotation, identical duration
+```
+
+`adofai_layout.reshape.flip_ranges` implements that and refuses to return a chart
+whose timing moved. On a 982-tile chart the export differs by 8 `Twirl` events
+and nothing else: same duration (175.750 s), same BPM curve (80–480), drift
+`0.000000000 ms`.
+
+This also uncovered a real bug in the timing model: `Twirl` floors were stored in
+a `set`, so two `Twirl` events on the same floor collapsed into one toggle and
+every following segment was interpreted backwards. Those charts were silently
+mis-timed before.
+
+### A side is not a Twirl
+
+The two quantities above are separate state, and the generator used to share one
+number between them: it wrote `angleData` as `180 - sign * rotation`, so a single
+`sign` was both the side the track bends to and the parity the planet spins with.
+For any rotation **above 180** (225, 270, 300 - the fast tiles this corpus is
+full of) those disagree, and the file bends the other way. Timing still landed
+exactly, so nothing caught it; the picture was simply mirrored on every fast
+tile. On one 1875-tile chart, 882 tiles turned against the side the planner had
+chosen.
+
+Now the side is a geometric heading change and the parity is derived from it:
+
+```
+bend      = sign * |180 - rotation|          what the track does
+parity    = +1 when (sign > 0) == (rotation <= 180) else -1   what the planet needs
+twirl     = parity changed since the previous tile
+```
+
+`adofai_layout.audit` reads an exported file back the way `simulate_times` does
+and reports per-tile `wrong_turn` / `wrong_rotation` / `straight_twirls`. All
+three are zero on every chart the project generates now, and a straight tile
+never carries a Twirl (it used to, because the old bookkeeping flipped the side
+of a 180-degree tile for no geometric reason).
+
+Two other things fell out of the same audit:
+
+* The phrase planner scored each phrase only against the phrases before it, so a
+  tangle inside one 96-tile phrase cost nothing. Scoring a phrase against its own
+  tail took a 1875-tile chart from `far 898` to `far 65` on identical slots.
+* `speedplan` derived a phrase tempo from a gap rounded to the microsecond
+  bucket. That 0.4 us per tile added up to 0.17 ms of drift by tile 646. The
+  tempo is now derived from a real gap of the bucket.
+
+Export keeps eight decimals of angle instead of four. Four was enough to look
+right and not enough to keep time: a heading rounded that hard moves the tile's
+duration by up to 5.3e-3 ms, which breaks the project's 1e-3 ms budget. At eight
+decimals a round trip is ~2e-8 ms.
+
+### Tempo per phrase, grid per tile
+
+`speedplan.plan_segmented` picks one tempo per phrase so the phrase's commonest
+gap lands on a round angle - and that choice decides the *parity* of every 45
+degree turn in the phrase, which nothing later knows how to undo. Running
+`grid.realign` on the result bends five tiles on a 1875-tile chart and takes the
+worst off-axis run from 20+ tiles to 8. On the same chart it also took `far`
+from 65 to 24 before untangling, because a single 45 degree shift rewrites the
+shape downstream.
+
+`grid._bend` had to be taught that a segmented plan's tile tempo is
+`bpm * multiplier` and not `bpm`: with the base tempo it wrote a hold that was
+off by the phrase scale, and only pauses exposed it.
+
+### Eight shapes were the ceiling
+
+The phrase planner used to draw every phrase with one of eight fixed bend
+patterns, mirrored. Each shape decides the *sides*, and the `Twirl` count then
+falls out of the sides - so a phrase whose 45-family turns all disagree with the
+parity it inherited pays a Twirl at every one of them, and no pattern can avoid
+that, because a pattern does not know the parity. Enumerating all eight shapes
+per phrase on the 1875-tile chart lands on 445 Twirls, which is above the 312
+the human chart spends and far above what the rhythm allows.
+
+`SkeletonOptions(mode="beam")` carries the parity as state instead, and offers
+exactly two futures per tile: keep the parity (the free side) or spend one Twirl
+and take the other. Scoring is on the segment the choice actually moves - the
+*next* one, because a tile's bend lands on the vertex after its own segment -
+against the committed chart and against the phrase's own tail. The beam keeps
+the cheapest six drawings but never two that leave in the same direction, since
+the next phrase inherits that heading.
+
+### One tempo per phrase is not the same as one tempo per run
+
+`plan_segmented` prices a switch by what the file will carry:
+`speedplan.speed_events` walks the slots from the chart's base tempo and counts
+every change in the *effective* tempo, and `build_with_pause` writes `SetSpeed`
+from that same function. A tile nudged and nudged back is two events, not one
+"phrase tempo change" - 130 of this chart's 147 events were that shape, and the
+old cost could not see them.
+
+That alone does not buy many events: the DP still has one tempo per phrase, so
+the nudges inside a phrase are fixed by the candidate. What buys them is letting
+each phrase hand *one* extra switch point to the DP at the seam where its note
+value changes (`split_rhythm`). On the 1875-tile chart, same slots pipeline, same
+beam, same untangle budget of 0:
+
+| tempo plan | SetSpeed | Twirl | far | total/tiny |
+|---|---|---|---|---|
+| one tempo per phrase, old cost | 147 | 294 | 13 | 31/14 |
+| one tempo per phrase, event cost | 136 | 326 | 67 | 96/21 |
+| **+ one switch point per phrase** | **108** | 324 | **9** | 34/17 |
+| + switch point, event cost | 116 | 368 | 15 | 44/22 |
+
+Pricing by events changes which plan looks cheapest but not the count; the
+switch point is what removes 39 of the 147. Pushing the event price up (x3, x10)
+reaches 93 - still above the 64 target, and it pays with four times the tiny
+curls, which is the trade the metrics exist to expose.
+
+The table above describes the earlier planner. `from-ticks` detects sustained
+changes in hit-interval distribution and repeating rhythm across several
+window sizes. Each section uses one BPM; speed can change in either direction
+at a section boundary. `report.json` records the BPMs and the evidence for
+each cut under `rhythm_sections`. Steady hit runs keep their turn pattern
+across search windows. Off-grid hits use exact fractional rotations.
+
+For comparison, `scripts/seat_routes_round.py` supports `--tempo-plan
+sections-old-bounds` (old boundaries, same section-level speed rules),
+`sections-monotone` (old boundaries and chart-wide monotonic speed), and
+`legacy` (the old per-phrase experiment). Collect new candidates before
+replaying model decisions with changed sections.
+
+On the 1875-tile chart, same slots, same phrase cut, `far` measured after export,
+re-read and untangle at a fixed 80-evaluation budget:
+
+| side policy | Twirl | far | total | spread |
+|---|---|---|---|---|
+| patterns | 863 | 19 | 48 | 1.64 |
+| beam, `twirl_weight=0.05` | 388 | 6 | 17 | 0.82 |
+| beam, `twirl_weight=0.5` (default) | 296 | 12 | 30 | 1.23 |
+| beam, `twirl_weight=2.0` | 241 | 1 | 115 | 1.25 |
+
+The beam spends a quarter of the Twirls and reaches `far 1`, but it buys that
+with small curls: `total` rises from 48 to 115 on the aggressive setting, because
+a tile-level search will trade a hundred tight loops for the absence of a wide
+one unless they are priced. `tiny_weight`/`short_weight` are what stop it from
+being free; the default sits where both `far` and `Twirl` clear their targets
+while `total` stays below the pattern control. `SetSpeed` is untouched by any of
+this - it is a decision of the tempo plan, not of the sides.
+
+## Improving an existing layout
+
+```powershell
+.\.venv\Scripts\python.exe -m adofai_layout.cli refine `
+  --chart "data\good\some_level.adofai" `
+  --out output\refine `
+  --phrase 16 --passes 3
+```
+
+It mirrors one phrase at a time and keeps a flip only if the shape score
+improves. The flip operation refuses to return a chart whose timing moved, so
+every accepted change is rhythm-neutral by construction.
+
+Validation on 20 random charts (400–4000 tiles, seed 2026), `--phrase 16
+--passes 3`, trained on the 768-chart corpus:
+
+| metric | result |
+|---|---|
+| timing drift, all 20 runs | `0.000000000 ms` |
+| score gain | mean `+0.082`, median `+0.045`, max `+0.312` |
+| charts that accepted no flip | 5 / 20 (already near the top of the proxy) |
+| self-intersections | 99.6 → 84.7 mean (‑15.0%) |
+| symmetry | 0.941 → 0.964 mean |
+| accepted flips | 3.4 mean |
+
+Three examples:
+
+| chart | score | flips | self-intersections | symmetry |
+|---|---:|---:|---|---|
+| Pastel Planet (927) | 0.106 → 0.351 | 9 | 79 → 36 | 0.90 → 0.97 |
+| Only Snow | 0.101 → 0.368 | 9 | 100 → 42 | 0.90 → 0.95 |
+| Nonbinarity | 0.292 → 0.516 | 7 | 70 → 40 | 0.91 → 0.94 |
+
+Granularity matters: phrase 16 worked best on a 982-tile chart (gain 0.379),
+phrase 32 gave 0.010 and phrase 64 gave 0.000. The search is hill climbing, not a
+guarantee of improvement.
+
+One correctness note worth keeping: `flip_ranges` toggles the **parity** of
+`Twirl` on each boundary floor rather than appending one. Appending looked right
+and passed a single-flip test, but on overlapping phrases a second `Twirl` on an
+occupied floor cancelled the first and reversed the rest of the chart. The guard
+caught it (285714 ms drift); the earlier version crashed a whole search instead
+of skipping the phrase.
+
+`compose` is the cruder sibling: it replaces the whole left/right sequence with a
+named template. That forces speed compensation and produces tangled, unplayable
+candidates (self-intersections 365–777, effective BPM down to 16), which the
+scorer rejects. Keep it for that diagnosis; use `refine` to actually improve a
+chart.
+
+
+## Removing the crossings a player can see
+
+The reviewer's verdict on the generated chart was that it still crossed itself
+too often, and the opening they hand-wrote to show what they meant is the useful
+part of that feedback. Measured, their opening crosses **six** times in 37 tiles
+- a *higher* density than the generated chart - but never once more than three
+tiles apart. Every one of those is a curl inside a single gesture: a run of
+sixteenths turns four times and the track closes a little triangle. Nobody sees
+those as a mistake.
+
+So one number ("self-intersections") is the wrong objective, because it prices
+the harmless curl exactly like the failure that matters:
+
+| bucket | segment gap | what it looks like |
+|---|---|---|
+| tiny | `j - i < 4` | a curl inside one gesture - normal |
+| short | `4 <= j - i < 8` | a loop closing over the next bar - tolerable |
+| far | `j - i >= 8` | the track coming back to a region it already left - the tangle |
+
+`adofai_layout.untangle` measures that profile and repairs only the far bucket,
+with the same timing-exact `flip_ranges` the refinement uses: mirror the arc
+between the two crossing segments, keep the change only if the weighted count
+falls. Because the operation is exact, untangling cannot move a beat.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\untangle_chart.py `
+  output\ticks-order\chart.adofai --out output\ticks-untangled
+```
+
+On the 646-tile chart:
+
+| | total | tiny | short | far | widest |
+|---|---:|---:|---:|---:|---:|
+| before | 36 | 13 | 10 | 13 | 76 |
+| after | 17 | 12 | 4 | **1** | 16 |
+| the player's opening (37 tiles) | 6 | 6 | 0 | 0 | 3 |
+
+Timing drift `0.000000000 ms`; tile count, pauses (4), speed events (88) and
+tilted tiles (19) are all unchanged - the only thing that moved is which side ten
+ranges of turns bend to. The same pass on five corpus charts reported 53 -> 23
+(far 34 -> 7) and 82 -> 10 (far 72 -> 3), and left the three already-clean charts
+byte-identical. `plot_compare.py` draws a before/after with the far crossings
+circled.
+
+
+## A small language model as the policy
+
+Everything above decides the layout with hand-written costs, and those costs were
+starting to fight each other: fewer Twirls meant more self-crossings, forbidding
+crossings meant drawing a ruler-straight line. The alternative is to let a model
+choose the sides, with the rhythm still fixing every rotation.
+
+The task is small enough to state exactly. Given the tick list, each tile's
+rotation is already decided; only the sign is free, so the model emits one of
+`l` / `r` / `s` per tile and the angles are rebuilt from that. Timing stays exact
+by construction - the model cannot produce an unloadable level.
+
+`build_policy_dataset.py` turns 1685 curated charts into 18,600 windows of 384
+tiles; `train_qwen_policy.py` LoRA-tunes Qwen2.5-1.5B-Instruct on them (r=16 on
+q/k/v/o, 300 steps, 29 min on a 8 GB laptop GPU, peak 4.83 GB).
+
+| measurement | value |
+|---|---|
+| held-out token accuracy, teacher forcing | **0.886** (always-`s` baseline 0.279) |
+| held-out token accuracy, free running | **0.58-0.66** |
+| target chart, 646 tiles, crossings (total / far) | **143 / 99** |
+| same chart, heuristic | 36 / 13 |
+
+The collapse is exposure bias, not capacity. Fed the human prefix it is right
+88% of the time; fed its own, one early mistake teaches it to repeat itself and
+it turns the whole chart one way - a single spiral, crossing itself 436 tiles
+apart. A heading guard at decode time (`--guard-gain/--guard-deg`) plus sampling
+eight sequences with different guards and keeping the cheapest by the geometric
+objective (`qwen_search.py`) drags it back:
+
+| | total | tiny | short | far | widest | Twirl/1000 | direct | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen, raw | 143 | 24 | 20 | 99 | 436 | 0 | - | - |
+| Qwen + guard + search + untangle | 20 | 16 | 2 | 2 | 19 | 183 | 0.44 | 2.88 |
+| heuristic + untangle | **17** | 12 | 4 | **1** | 16 | 260 | 0.13 | 1.37 |
+
+Two things are worth reading off that table. The search closes the crossing gap to
+near parity - and it has to score the *repaired* chart to do it, because a sample
+with forty crossings the repair can untangle is worth more than one with fifteen
+it cannot. But the surviving Qwen layout pays for it elsewhere: `direct` 0.44 and
+`spread` 2.88 mean one enormous straight run and a small cluster at the end,
+because the heading guard turns "don't spiral" into "go east forever". Fewer
+crossings, worse layout - the same trade the hand-written costs kept making.
+
+So the shipped chart stays the heuristic one. Token-level beam search would not
+have saved it either: each beam needs its own copy of a 646-token KV cache
+(~220 MB), and the copying costs more than the search saves - which is why the
+beam is lifted to sequence level.
+
+The obvious next step is teaching it from its own mistakes: scheduled sampling,
+where the model's own tokens are fed back as the prefix and the gold answer is
+still what gets scored. That needs a second forward per step, and at 1038 tokens
+it did look like an 8 GB wall - but the log says otherwise. Peak allocation sat
+at 4.41 GB the whole way through, while the time per step doubled every twenty
+steps (5.3 s, then 13.4 s, then 25.5 s) at 100% utilisation and 43 W. That is the
+laptop's power and thermal ceiling, not memory. Dropping the window to 256 tiles
+and the sequence to 520 tokens brought it back to a flat 3.7 s per step at
+4.25 GB, 67 C and 91 W, and the run finished in thirteen minutes.
+
+| | token accuracy |
+|---|---:|
+| first round, teacher forcing | 0.886 |
+| after scheduled sampling (35% of the prefix replaced) | **0.9002** |
+
+Six held-out charts, each rebuilt from its own inferred grid, both candidates
+pushed through the same `repair_tilt` + `untangle` chain, crossings counted on
+what ships:
+
+| chart | tiles | human far | heuristic far / tw / spread | policy far / tw / spread |
+|---|---:|---:|---:|---:|
+| Happy Merry-Go-Round | 839 | 0 | 25 / 324 / 0.99 | **0** / 70 / 2.22 |
+| Blithe | 656 | 61 | 26 / 367 / 0.48 | **0** / 479 / 0.94 |
+| Mdrqnxtagon | 605 | 0 | **2** / 278 / 4.04 | 20 / 26 / 4.22 |
+| 무지성 댄스 증후군 | 583 | 3 | 7 / 341 / 2.11 | **1** / 129 / 1.78 |
+| Taxi (CDF Edit) | 244 | 0 | **1** / 328 / 1.07 | 11 / 41 / 0.48 |
+| Relics | 794 | 13 | 126 / 325 / 0.74 | **65** / 30 / 0.94 |
+| **pooled** | | **77** | **187** / 327 | **97** / 129 |
+
+Four wins, two losses; pooled far crossings 97 against 187, total 110 against
+224. Two caveats keep that from being a clean victory. The policy gets four
+heading guards tried and the cheapest surviving is reported, which is selection
+on the evaluation metric; the two losses survive that advantage, so they are
+real. And where the policy wins it often does so by going straight - spread 0.48
+and 0.94 against the human 1.06 and 1.83.
+
+The last row of that table is the more useful finding, and it is not about the
+language model at all: **the heuristic Twirls 3.6x more than the human charts**
+(327 against 90 per thousand tiles) and draws in tighter space - mean spread 1.57
+against the human 2.40 on these six, and 0.93-1.37 on the chart this project
+actually ships versus a corpus median of 2.72. The generator has never had a term
+asking for room: `clearance` rewards distance from the *nearest* segment, so
+packing tightly is free, and the Twirls are what it pays to buy the room back.
+That mismatch, not the absence of a model, is what "too many crossings" has been
+about all along.
+
+
+## Charts from hit timestamps
+
+```
+python -m adofai_layout.cli from-ticks --ticks data/ticks/side-story.txt --out output/from-ticks
+```
+
+The input is one millisecond per line. `infer_grid` recovers the tempo from the
+gaps (340 BPM with 16th notes = 11.0294 ms on the track tested here; 170 BPM with
+32nd notes is the same grid and the same error, so the tie goes to the coarser
+subdivision). Timestamps are snapped to that grid before building: the file
+carries three decimals only, and a 0.0003 ms discrepancy is enough to make an
+obviously-intended 90 degree tile look infeasible and collect a pointless pause.
+
+**Pause Tiles were missing from the timing model.** `Pause` stores `duration` in
+beats, one beat being the time of a 180 degree tile (`60000/bpm` ms), and it
+holds the planet on its floor without changing rotation. 625 of the 768 charts
+in the corpus use it - 10,371 events - so every duration and BPM figure reported
+for those charts before this fix was wrong. Shape features were unaffected (they
+are geometric), but nothing time-derived could be trusted.
+
+Floors are 1-based (`angleData[0]` is floor 1) and a pause fires on arrival, so
+it stretches the segment *leaving* that floor. A pause that should hold the gap
+between hit `g` and hit `g+1` therefore belongs on floor `g+1`, not on `g`.
+Emitting `g` put every silence one tile early: a note that should be held got
+played, and the rest opened in front of it. The convention is taken from the
+event's documented behaviour; it is the one thing here that cannot be checked
+without launching the game, and the editor's purple pause icon shows it at a
+glance.
+
+**A hold needs a visible break.** The planet freezes, so on the other side of a
+pause the track continues from the same tile as before and the two halves are
+only told apart by memory. The player's own opening answers this with a
+`PositionTrack` of four tiles on the floor immediately after every `Pause` -
+four of them in thirty-seven tiles. `insert_pause_jumps` does the same: one
+`PositionTrack` on `floor + 1`, four tiles along the normal of the heading
+(the side with more room, so the jump never lands on the track it just left).
+It is a pure translation of everything that follows, so no duration can move.
+
+Two build modes, both exact:
+
+| mode | mechanism for leftover time | result on the test track |
+|---|---|---|
+| `build_from_ticks` | SetSpeed only, rotation follows the gap | 356 self-intersections, effective BPM 42.5-340, 85 speed events, score 0.003 |
+| `build_with_pause` | Pause for silences, SetSpeed only when a note is too dense | **8 self-intersections, symmetry 0.965, 55 pauses, 6 speed events, score 0.685** |
+
+Direction is free in both: `rotation = 180 - (angle[i] - angle[i-1])` and a
+`Twirl` flips the sign convention, so flipping a range changes the side without
+changing the duration. `build_with_pause` uses that to pick each turn by
+measuring clearance from the segments already placed, then a short scramble
+(`--refine-phrase 8`) hill-climbs the structure score. Round-tripping the
+exported `.adofai` reproduces every timestamp to `0.000000000 ms`.
+
+Two traps worth recording, because both produced plausible-looking garbage:
+
+- **Rotation has a cliff at 360 degrees.** `fmod(rotation, 360)` turns a value a
+  hair under 360 into 0, so a 1.4 second tile became a zero-length one.
+  Everything now stays at or below 300 degrees.
+- **A run of dense notes compounds SetSpeed.** Multipliers are relative to the
+  currently effective BPM, so writing `0.25` on 103 consecutive 32nd notes drove
+  the tempo to `1e-62` and the chart to `1e59` ms.
+
+## Three things that make a chart feel generated
+
+The first playable build exposed three problems that are all the same kind of
+mistake: a constraint that the timing model ignores because it is not about
+timing.
+
+| symptom | cause | fix |
+|---|---|---|
+| 518 Twirls on 646 tiles | a fixed R/L alternation that the seed signs disagreed with, so half the tiles were "flipped" | direction is a state: one Twirl covers a whole run, and a bend pattern decides the shape |
+| 55 pauses, several of them 88 ms | every leftover millisecond became a `Pause` | a hold is only emitted once it is long enough to read as a silence; otherwise the tempo nudges |
+| the tail sat at 45 degrees to the axes | nothing tracked `heading mod 90` | the planner tracks it and inserts one 45 degree bend where the rhythm allows |
+
+**Pause is for silence, not for held notes.** A 2-beat gap at 340 BPM is a half
+note. Spending it as `180 degrees + 1 beat of pause` puts a hold on a note that
+is actually being played, and 29 of them turned the chart into a stutter. The
+planner now refuses any hold shorter than `--pause-min-beats` (default 3) and
+pays the difference with a local tempo multiplier instead.
+
+**Twirls are a state, not a per-tile decision.** Without a Twirl a tile's step is
+`angle[i] = angle[i-1] + (180 - rotation)`; a Twirl mirrors that for as long as
+it stays active. So one event is enough for a run of turns in the same
+direction, and the only thing a per-tile sign choice costs is a Twirl per tile.
+`--side-pattern` therefore decides the shape (a period is how many turns run the
+same way before reversing) and the builder emits a Twirl only where the run
+actually changes. With `--side-pattern auto` the period is not guessed: the
+builder tries a handful, measures each with `calibrate.chart_stats`, and keeps
+the one that lands inside the corpus band (regenerate the band with
+`scripts/corpus_stats.py data/good`). Measured over 768 charts, per 1000 tiles:
+
+| metric | p25 | median | p75 | p90 | this chart |
+|---|---|---|---|---|---|
+| Twirl | 144 | 209 | 247 | 292 | **272** |
+| Pause | 0.4 | 1.7 | 4.2 | 8.1 | **6.2** |
+| SetSpeed | 18 | 28 | 47 | 80 | 139 |
+| self-crossing | 1.5 | 5.2 | 20.7 | 86 | **13.9** |
+| turning tiles | 0.67 | 0.73 | 0.78 | 0.85 | 0.36 |
+
+Tilt is now 19 tiles of 645 (longest run 9, ends on the grid) against 159 with a
+150-tile run before the repair pass existed.
+
+Two rows are still out of band, and both trace to one decision. At 340 BPM the
+most common gap (176 ms) is exactly one beat, so it becomes a straight tile: the
+chart turns on 36% of tiles where the corpus turns on 73%. The 29 gaps of two
+beats cannot be a single tile at all (that needs 360 degrees, which the format
+cannot express), so each costs two `SetSpeed` events - 58 of the 136. Charting at
+170 BPM removes both problems but doubles the entry count, because every eighth
+note then bends instead of running straight.
+
+**The grid is a global state.** Heading accumulates as the sum of rotations, and
+45/135/225-degree rotations move it off the 90 degree grid while 90/180/270 leave
+it alone. Nothing later in the chart can know that it should bend back, so one
+stray 16th note tilts the rest of the level - exactly what happened at tile 498.
+`grid.realign` tracks the parity and, wherever the tilt would run longer than
+`--max-tilt-tiles`, spends one extra 45 degrees on the cheapest tile: free when
+the tile already holds a pause, otherwise a single multiplier within 1.3x. Every
+correction keeps the gap length identical, so the timestamps still land exactly.
+
+## Why a level refuses to open
+
+The trace below names a .NET conversion but not the key that caused it:
+
+```
+Error loading level file at .../chart.adofai: Input string was not in a correct format.
+  at System.Convert.ToInt32 (System.String value, ...)
+  at ADOFAI.LevelData.Decode (...)
+```
+
+`LevelData.Decode` walks a fixed key list and converts each value, so any key
+whose *shape* is wrong kills the load, and a missing key is silently tolerated.
+The generated files used to write `"version": "3.0.0"`, which is read with
+`Convert.ToInt32` - a chart format version is an integer, never a string.
+Version 15 charts also want JSON booleans (`true`), while older files store the
+strings `"Enabled"` / `"Disabled"`; `Convert.ToBoolean("Enabled")` throws too, so
+mixing the two conventions is fatal. `settings.py` now holds one complete,
+load-tested version 15 block copied from an editor-saved chart, and every writer
+goes through `default_settings`.
+
+Check a file before opening it:
+
+```
+python scripts/validate_chart.py path/to/chart.adofai
+python scripts/validate_chart.py path/to/chart.adofai --fix   # rewrite settings only
+```
+
+It reproduces the loader's type expectations (ints, floats, booleans, enum
+names, `parallax`/`position` pairs), range-checks `angleData` against `[0, 360)`
+and checks that every action's `floor` is inside the chart. `--fix` keeps the
+angles, actions and audio name and only rebuilds `settings`.
+
+Two more silent traps that this pass surfaced:
+
+- **`(-1e-16) % 360.0` is exactly `360.0`** in IEEE doubles, and a 360 degree
+  heading is outside the format's domain. One reconstructed chart had a `360.0`
+  entry. `rhythm._norm` now folds that edge case to zero, and the writer
+  re-checks after rounding 4 decimals, because `359.99997` rounds up to 360.
+- **`songFilename` is what makes the level audible.** Without it the game has no
+  audio to play. `from-ticks --song-file name.ogg` sets it, and when the output
+  folder holds exactly one audio file it is detected automatically.
+
+## MCP server
+
+The server exposes:
+
+- `analyze_chart(path, output_dir?)`
+- `preview_chart(path, output_path?)`
+- `generate_layout(timestamps_ms, bpm, pattern?, output_path?, start_angle?, seed?)`
+- `compare_layouts(timestamps_ms, bpm, patterns?, output_dir?)`
+- `score_chart(chart_path, model_path?)`
+
+Run it over stdio:
+
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m adofai_layout.mcp_server
+```
+
+Example MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "adofai-layout-ai": {
+      "command": "E:\\nihao\\ADOFAI-Layout-AI\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "adofai_layout.mcp_server"],
+      "env": {
+        "PYTHONPATH": "E:\\nihao\\ADOFAI-Layout-AI\\src"
+      }
+    }
+  }
+}
+```
+
+## Status
+
+Working: parser (with bounded, recorded repairs for real-world defects), timing
+model, vectorised geometry metrics, SVG preview, MCP tools, archive import with
+effect stripping, curation, the rhythm-exact flip operator and the `refine`
+search.
+
+Corpus: 768 charts after layout-level dedupe and removal of sub-64-tile easter
+eggs, from 680 distinct archives across three download batches (the downloader
+wipes its own folder between batches, so the zips are gone; `scripts/provenance.py`
+rebuilds the mapping from `import_manifest.jsonl` plus the file names and labels
+each row `manifest` or `filename` according to how it was recovered).
+
+The scorer is a structural proxy, not a taste model, and this file says so
+wherever the numbers appear. Doubling the corpus did not move the informative
+AUC, which is the clearest sign that the remaining gap is labels, not data. The
+honest next step is still human calibration (the blind A/B page is ready) or
+external signal such as play counts and retry rates. Until then, `refine`
+should be read as "fewer crossings, more symmetry", and its reported gain should
+be read with `--feature-set shape`.
+
+## Phrases come from the ticks, and plans come before tiles
+
+`phrase_bounds` used to read `slot.pause`, which made the tempo planner the author
+of the layout's structure - and the two fed each other: pauses cut phrases,
+shorter phrases spent more long notes as pauses, which cut the chart again. On the
+1875-tile chart that loop produced 47 phrases with a median of *three* tiles and
+26 fragments of one to three tiles; a phrase centroid moved 2.3 units, so there
+was nothing to compose.
+
+`segment.py` reads only the gaps: silence against the local median, the density
+change across the seam, and novelty against the previous bar. A small DP maximises
+total boundary strength minus a fixed price per phrase, with 16..96 tiles as hard
+bounds. 1875 -> 24 phrases (median 83), 646 -> 9 (median 80); the human chart has
+25 phrases of 96, and the phrase centroid now steps 16.5 units against its 15.5.
+Fragments: 26 -> 0. Self-closing loops: 33 -> 3 (human 8).
+
+`seat.py` adds the layer above the beam: propose a few drawings the phrase can
+actually reach (`reachable_landings` builds them from the parity the chart is
+already in, so a proposal costs 0-2 Twirls instead of thirty), try each with the
+same beam, measure what came back (landing, handover, far/tiny/Twirls) and either
+keep it or hand the phrase back to the beam with the reason recorded. Every plan,
+trial and choice is in the log, so "why is this phrase here" has an answer.
+
+`seat_ranker.py` is the model arm: a 15-feature pairwise ranker over frame-relative
+descriptors, trained on the human chart's own 80-tile windows. It only orders
+proposals and cannot invent one, so a bad model costs beam runs, never correctness.
+`scripts/seat_ablation.py` runs the three arms (beam / rule / model) with the
+segmentation, slots, beam width and trial budget all held fixed.
+
+## A choice needs options that trade off, and a fact about what comes next
+
+`routes_for_phrase` used to keep one route per handover direction. That looks like
+variety and is not: the beam's cost landscape prefers one corner of the space, so
+the five "choices" were five copies of the same arc, with `far` at 0 for all of
+them and Twirls within 2 of each other. Nothing could choose between them, and
+the model's 23-of-24 agreement with the rule was a property of the candidate set,
+not of the model.
+
+The frontier now keeps routes by *what they trade*: cheapest drawing, furthest
+advance, freshest ground, fewest crossings, largest radius, a route that holds the
+current radius, and one representative per handover direction. A route is only
+dropped when another is no worse on every axis and handover within 30 degrees -
+two different handovers are different compositions, not a worse copy of the same
+one. Median spread on the 1875-tile chart: 9.1 tiles of advance, 9.4 of radius,
+4 handover directions.
+
+Each kept route is then *measured against the next phrase*: the same beam is run
+from that route's handover, and the result - how cleanly the next phrase can be
+drawn, how far it can advance, how much fresh ground it still has - goes into the
+candidate. The one field with real spread is `next_progress` (24.8 tiles between
+best and worst route); `next_fresh` varies by 0.04 and the crossing counts by 0.17,
+so those terms only break ties, and switching them on moved the long chart from 0
+wide crossings to 12. They default to off for that reason.
+
+The measured frontier then behaves like this (1875 / 646, exported and reloaded):
+
+| arm | 1875 far/total/Twirl/rmax | 646 far/total/Twirl/rmax |
+|---|---|---|
+| plain beam, width 12 | 3/35/324/106 | 0/15/185/127 |
+| bucket frontier + old rule | 0/25/294/150 | 1/28/189/94 |
+| Pareto frontier + old rule | 34/63/328/163 | 1/27/190/82 |
+| Pareto frontier + preview rule | 0/27/302/137 | 0/19/193/103 |
+
+More candidates make the old rule worse first - the new extremes win on
+`progress` and then cut their own later path - and the preview is what repairs it.
+The rule weight surface is a knife edge (radius weight 0.03 -> far 6, 0.04 -> 0,
+0.05 -> 35): one early choice among twenty-four decides the whole chart, which is
+the reason the remaining gap is not a tuning problem.
+
+`seat_routes_round.py --mode probe` measures a model decision without pretending
+the chain can be replayed: same prefix, one decision changed, rule afterwards. On
+646 two of five model deviations cut `total` by 7 and 11; on 1875 none of fourteen
+did, and the worst cost 55.
+
+## Commit at the end of the chart, not at the end of every phrase
+
+A phrase used to pick one route and commit it. That makes every later phrase a
+function of that one choice: on the 1875-tile chart a single different decision at
+phrase 0 invalidated the decisions for the other 23, which is why the model could
+not be evaluated as a planner at all.
+
+`layout_with_chain_beam` keeps 8 prefixes alive. Each phrase expands every prefix
+into its routes, ranks by `chain_key`, and keeps the best prefix per (radius band,
+handover) so the survivors are different drawings. `chain_key` is a tuple, not a
+weighted sum: any wide crossing loses to none, any self-closing phrase loses to
+none, a chain below 0.8 of the radius schedule loses to one on it, and only then
+do crossings, radius error, outward speed, Twirls and beam cost speak. A weighted
+sum has an exchange rate - 0.03 and 0.04 for the radius term produced far 6 and
+far 0 on the same chart - and a tuple does not.
+
+Twirls sit after crossings but before radius: moving them ahead of crossings
+("spend fewer Twirls even if it crosses") took the 646-tile chart from 15
+crossings to 32 and the 1875 from 12 to 45.
+
+| arm | 646 far/total/Twirl/rmax/loops | 1875 far/total/Twirl/rmax/loops |
+|---|---|---|
+| plain beam, width 12 | 0/15/185/133/0 | 3/35/324/106/3 |
+| bucket frontier + old rule | 1/28/189/94/2 | 0/25/294/150/4 |
+| layered key, chain=1 | 2/26/185/93/4 | 2/31/322/175/3 |
+| layered key, chain=8, bucket | 0/18/177/125/1 | 0/12/292/218/0 |
+| layered key, chain=8, pareto | 0/15/181/133/0 | 0/12/306/179/2 |
+
+The lookahead, not the rule, is the lever: chain=1 with the same candidates and
+the same key still spends 31 crossings on the 1875-tile chart where chain=8 spends
+12. And the candidate set is now the binding choice rather than the model - the
+long chart wants the bucket frontier (292 Twirls against the Pareto set's 306 at
+equal crossings), the short one wants the Pareto extremes (15 crossings and radius
+133 against 18 and 125).
+
+Route identity is a fingerprint now (`end`, `exit`, `progress`, `fresh`, the
+crossing counts, Twirls, a hash of the quantised polyline, six sample points, and
+a hash of the side sequence). Landing plus handover never identified a drawing:
+two routes can end on the same tile, hand over on the same heading, and have gone
+round opposite sides of the chart.
+
+## A delivered chart has to be drawn per phrase to be judged
+
+The arms above write `.adofai` files, and `Chart.settings` comes from the
+template, so an exported file opens with no song, no offset and no artist - the
+one part of a chart nobody can invent. `scripts/classic_deliver.py` copies those
+fields from the source chart (its timeline is where the ticks came from, so the
+music stays aligned) and normalises `separateCountdownTime`, which first-town
+stores as the string `"Enabled"`; v15 throws on that. All four arms now pass the
+loader check with song metadata attached.
+
+`plot_path.py` draws one blue thread, which answers "does it coil" but not "did
+it decide where to be". The delivered drawing colours each phrase (blue ->
+magenta -> orange along the chart), marks the phrase ends, and overlays the
+radius schedule (`radius_target`, 8 -> 4.2*sqrt(tiles)) as dashed circles centred
+on the first tile. Both are read off the reloaded file.
+
+Both charts, four arms, same ticks, same segmentation, same beam width 12:
+
+| arm | 1875 far/total/Twirl/rmax/loops | 646 far/total/Twirl/rmax/loops |
+|---|---|---|
+| plain beam, width 12 | 3/35/324/106/3 | 0/15/185/127/3 |
+| bucket frontier + old rule | 0/25/294/150/4 | 1/28/189/94/2 |
+| chain=8, Pareto | 0/12/306/179/2 | 0/15/181/133/0 |
+| chain=8, bucket | 0/12/292/218/0 | 0/18/177/125/1 |
+
+The look, honestly: the crossings and the loops are gone, and the drawing does
+leave the start on the schedule, but the seams are still visible. On the 646-tile
+chart the first four phrases run as one near-horizontal line between r18 and r57 -
+the beam will not spend a tile turning - and the last two phrases pack their turns
+into a knot at the end. That is not a search weakness: the per-phrase candidate
+set and the chain key both score a phrase on its own landing and handover, so a
+phrase that runs straight and hands over cleanly is "good" even when the next
+phrase has nowhere to go but into itself. The radius schedule is a floor that the
+chain checks, not a shape it composes toward.
+
+## A tempo section can only be as fast as the section before it
+
+`plan_sections` now reports, per section, the exact tempo set it can be encoded
+at, the single gap that sets its ceiling, and which of three different things
+stopped it from reaching the tempo its own notes imply: `geometry` (this section
+cannot encode it at all), `sampling` (the candidate generator never proposed it),
+or `one-direction` (a candidate exists; the monotone run cannot reach it). The
+set is a union, not a range, because a long gap is either a turn or a hold and
+nothing in between: at 340 BPM a 352.941 ms gap is a 360 degree spin (over the
+300 limit) and a one-beat hold (under the three-beat minimum).
+
+The report changed the diagnosis. On the 1875-tile chart, floor 178 holds a
+1058.82 ms silence, whose section can only be played at 1-94.444 BPM; that single
+gap sets the chart's only speed change and every later section inherits it.
+Floors 367-398 could be played at 680 BPM (90 degrees of bend) - the section
+itself is feasible up to 2266 - but the monotone run caps it at 94.444, so all 32
+tiles fold back 167.5 degrees. Floor 782 has no conflict at all; it sits below
+its upstream cap and the plan still chose 94.444 on cost.
+
+Dropping the monotone rule, as a measurement rather than a shipping mode, prices
+the constraint exactly:
+
+| chart | monotone: tiles bending >90° | free: same | monotone changes | free changes |
+|---|---:|---:|---:|---:|
+| First Town, 1874 gaps | **1796 (96%)** | 655 (35%) | 1 | 15 |
+| Side Story, 645 gaps | **575 (89%)** | 330 (51%) | 4 | 8 |
+
+Sweeping the speed-change price from 3.0 to 0.0 leaves the monotone plan at 1796
+and 575 on every setting; the free plan reaches 643 and 323. Boundaries and BPM
+candidates move individual sections, not this number: the two charts alternate
+fast and slow passages that need 340-680 and 85-141 BPM, and a sequence that may
+only fall cannot serve both sides.
+
+The section plan also costs more than it looks like it saves. At the same search
+budget:
+
+| chart · arm | SetSpeed | Twirl | far/total/tiny | phrase step | coverage |
+|---|---:|---:|---:|---:|---:|
+| First Town, old per-phrase chain8-bucket | 131 | 292 | 0/12/11 | 16.4 | 0.37 |
+| First Town, section chain8-bucket | 1 | 1724 | 0/20/16 | 9.1 | 0.20 |
+| Side Story, old per-phrase chain8 | 49 | 181 | 0/15/10 | 29.2 | 0.37 |
+| Side Story, section chain8 | 4 | 538 | 0/9/8 | 4.9 | 0.18 |
+
+One speed change instead of 131 buys a monotone file and loses the drawing: 96%
+of the tiles fold past 90 degrees, the phrase centroid stops moving, and coverage
+drops by half. The unit tests and the `sections` arm stay, but the old per-phrase
+plan is still the better chart, and the model comparison in `think-*.html` was
+run against it.
+
+`scripts/think_log.py` is the audit the round reports were missing: one row per
+phrase with the rhythm it saw, the section it sits in, every candidate's
+progress/radius/crossings/Twirl/next-phrase-progress, the rule's pick, the
+model's pick, the sentence it wrote, and the measured `delta far / delta total /
+delta Twirl` of that one decision with the rule afterwards.
+
+## Section seams can be audited, and most of them are not tempo changes
+
+`scripts/section_audit.py` grades every accepted seam three ways: a **missed**
+cut (a candidate inside a section scoring at least as well as the weakest
+accepted one), an **extra** cut (both sides got the same BPM and the score is
+below the median), and a **shifted** seam (a stronger candidate within six tiles).
+On the two development charts: First Town 38 sections / 37 seams / 17 real tempo
+changes / 10 extra / 0 shifted / 0 missed; Side Story 15 / 14 / 6 / 3 / 0 / 6.
+
+Zero shifted is the useful result: every seam is on its strongest local tile, so
+"which tile" is not the question. The extra seams are mostly paired around an
+eight-tile ornament (36/44, 119/127, 1743/1751, 1826/1834) - a change of
+arrangement at the same tempo, which is a legitimate reason to cut. Side Story
+has one real missed cut: floors 499-503 score 1.51/1.45/1.42 against a median
+accepted seam of 1.11, and adding it takes micro-crossings from 5 to 4 and tiny
+from 4 to 3 for one more speed change. Merging Side Story's three same-tempo
+seams (330, 418, 566) changes nothing at all, which is the other half of the
+audit: those seams are neither wrong nor load-bearing.
+
+Arrangements can now be forced per section (`SkeletonOptions.forced_patterns`,
+`--force-pattern "367-398:+-"`). On First Town, forcing `+-` on the 32-tile fast
+sections gives 507 -> 495 (367-398), 498 (701-732) and 494 (both), against 0/23/21
+crossings at baseline. The saving is an order of magnitude smaller than the -32
+recorded by hand, and the reason is worth stating: at 680 BPM those tiles rotate
+90 degrees, so a fixed `+-` sequence flips parity on every tile and pays a Twirl
+each time, while the beam spends one Twirl to set parity and then keeps it. A
+"straight run" has to mean "set parity once", not "alternate signs".
+
+Forcing 701-732 alone does **not** reproduce the +32 wide crossings: total stays
+23, far stays 0, only rmax grows 191 -> 212. Forcing both sections together costs
++4 (23 -> 27). The regression is real but small in this implementation, because
+the constraint is handed to the chain and the following sections route around it;
+a fixed replacement that never re-searches is what accumulates the large crossing
+count.
+
+## A straight run is 180 degrees, and re-searching the suffix is not free
+
+The earlier "force `+-`" experiment was the wrong instrument: at 680 BPM those
+tiles rotate 90 degrees, so alternating signs only bends the track the same way
+and pays a Twirl every tile. A straight run is 180 degrees of play rotation -
+1360 BPM at a 44.118 ms gap - and it reuses the parity already in place, costing
+zero Twirls inside the section.
+
+With the same landed prefix, only the suffix policy changes:
+
+| chart · change | section Twirl | SetSpeed | chart Twirl | far/total/tiny |
+|---|---:|---:|---:|---:|
+| First Town baseline | 32 | 18 | 507 | 0/23/21 |
+| 367-398 straight, keep suffix | 0 | 19 | 475 | 0/23/21 |
+| 367-398 straight, re-search | 0 | 19 | 460 | 0/29/26 |
+| 701-732 straight, keep suffix | 0 | 19 | 475 | 32/55/21 |
+| 701-732 straight, re-search | 0 | 19 | 467 | 3/27/22 |
+
+`keep` reproduces the hand measurement exactly: 475 with 32 wide crossings on
+701-732. Re-searching removes 29 of those 32 (far 3, total 27) - so the suffix
+policy, not the straight run, was the cause - but the last 3 are structural (the
+section's own exit) and the repair costs total 23 -> 27. On 367-398 the same
+re-search trades 15 more Twirls for 6 more crossings, which fails the current
+bar. The lesson for the next round: a section's plan has to be priced by what its
+exit does to the following sections, which is a section-level decision, not a
+tile-level sign sequence.
+
+## A section plan can fail alone and pass once its neighbour moves
+
+`SkeletonOptions.forced_signs` pins a landed prefix tile by tile, so a section can
+be re-planned from any floor without unlocking the chart. `scripts/segment_negotiate.py`
+combines that with section plans (`straight` = 180 degrees of play rotation, 1360 BPM
+at a 44.118 ms gap; `repeat4` = `++--` at the section's own tempo; `keep`) and
+adopts a candidate only when the exported chart passes far = 0, total and tiny no
+worse than the baseline, drift <= 0.001 ms and a clean loader.
+
+On First Town with the fixed 38-section segmentation: 367-398 straight passes
+alone (507 -> 475 Twirl, total/tiny unchanged, +1 SetSpeed). 701-732 fails every
+way it is tried alone - straight with the suffix kept (32/55), straight with the
+suffix re-searched (3/27), straight negotiated from 681 (0/24/22) or from 576,
+and `++--` (5/28) - so it falls back. But three straight sections change the entry
+that 701-732 inherits, and the same plan then passes from 681:
+
+| combination | SetSpeed | Twirl | far/total/tiny |
+|---|---:|---:|---:|
+| baseline | 18 | 507 | 0/23/21 |
+| 367 + 1137 + 1504 straight | 22 | 411 | 0/23/21 |
+| + 701 straight, negotiated from 681 | 23 | 375 | 0/23/21 |
+
+507 -> 375 Twirl (-26%) with `far` and both crossing counts unchanged, drift
+0.471 us, loader ok. The adoption rule is "lowest Twirl among the candidates that
+pass", not "first one that passes", and a candidate that fails is never adopted
+silently - 701-732 alone is exactly that case.
+
+## A section plan has to be proposed, searched and accepted
+
+The 507 -> 375 result used to depend on a command line that named four tile
+ranges and a negotiation seam. `scripts/section_search.py` takes the ticks and the
+song BPM instead. It asks `section_plans.propose` which sections the rhythm
+supports, and the answer on First Town is exactly the four 32-tile runs - a
+section whose gaps are all 44.118 ms becomes `straight` at 1360 BPM (180 degrees
+of play rotation, one section tempo, zero Twirls inside), and the same section
+offers `repeat4` because every tile is a quarter turn. Side Story proposes
+nothing, and the report says why per section: the 53-tile opening holds a Pause,
+and its three uniform 32-tile runs would need 5440 BPM for a half turn, which is
+outside the planner's range and already 5.6-11.3 degrees off straight.
+
+Applying a plan is part of the search. A straight run only changes tempo, so it
+can reuse the landed side sequence (`keep`, one second, exact). A plan that
+changes sides has to be drawn by the beam, and `strict_sides` kills a branch whose
+parity cannot produce the requested side instead of dropping the rule and
+overwriting the signs afterwards. When `keep` leaves crossings, the set is
+redrawn from the earliest crossing's section, then from the section before it -
+`pin 681` is derived from the failing pair at 654/714, not typed in.
+
+| policy | plan sets | best passing | Twirl | far/total/tiny |
+|---|---:|---|---:|---:|
+| greedy | 6 | four straight runs, `pin 681` | **375** | 0/23/21 |
+| pooled | 24 | 367 straight + 701 `++--` + 1137/1504 straight | 386 | 0/23/21 |
+
+Greedy needed six plan sets; the pooled beam spent four times the budget and
+still trailed by eleven Twirls, because at width 4 it pruned "367 + 701 straight"
+(430 Twirls, total 24) before the last two sections could repair the one extra
+crossing. The lesson is about the pool's promise function, not about pooling:
+ranking by crossings first threw away exactly the set that later won.
+
+The 701 case is preserved as a search event rather than a hand measurement: alone
+it fails (465, 0/24/22), with 367 it still fails (430, 0/24/21), and after 1137
+and 1504 move, the same plan passes at 375. Greedy retries rejected sections on
+its second sweep, which is why it finds it.
+
+All five charts ran through the same command. Side Story and three held-out human
+charts proposed nothing and fell back in 0.3-2.0 s each - their sections rarely
+share one gap. Widening the proposal to mixed-gap sections is the next round's
+job, not something a looser definition of "straight" would fix.
+
+## The deliverable is one file per song
+
+`output/deliver/` now holds exactly the charts that can be played, named with
+their Twirl count, plus `MANIFEST.md` (tiles, tempo, crossings, drift, source).
+The comparison pages under `output/classic/` are records of how those numbers
+were reached, not charts to open.
+
+The search used to leave one `.adofai` per plan set and per application mode -
+91 files for the 1875-tile run alone, which is how "which one is the chart"
+became a fair question. `section_search.py` now keeps only the chosen chart and
+the two finalists (`--keep-intermediate` restores the old behaviour), and
+`classic_round2.py` removes the previous `output/classic/section-search-*`
+delivery page before writing the new one. Re-running either command therefore
+replaces the previous delivery instead of adding to it.
+
+Current delivery:
+
+| song | file | SetSpeed | Twirl | far/total/tiny |
+|---|---|---:|---:|---:|
+| First Town Of This Journey | `output/deliver/first-town-375.adofai` | 23 | 375 | 0/23/21 |
+| First Town, TUFPLAY ver. (646) | `output/deliver/first-town-tufplay-260.adofai` | 7 | 260 | 0/8/6 |
+
+## Straight and square-corner layout trial
+
+`scripts/section_search.py` now searches with the orthogonal preference by
+default and writes to `output/section-search-orthogonal/`. Use `--no-orthogonal`
+to reproduce the previous search. The separate `from-ticks` command accepts
+`--orthogonal` with its segmented pipeline.
+
+The beam favors horizontal and vertical strokes, especially at the opening and
+on consecutive straight tiles. It does not generate `repeat4` plans in this
+mode and rejects runs of three consecutive same-side turns of less than 90°.
+Isolated non-square rhythm turns can remain: the layout does not round headings
+or retime individual notes to fit the axes. Mixed sections get a square-corner
+tempo candidate only when one tempo maps all their gaps to 90°, 180° or 270° of
+play rotation. The final checks use the reloaded chart and report raw headings
+and shared-window progress separately from PositionTrack-adjusted crossings.
+
+The straight-handoff experiment scores a short connector against the straight
+stroke it feeds, even across a window cut. `--diverse-handoffs` keeps distinct
+landing headings and Twirl parities at the same beam width. `--stroke-lookahead`
+also enables `--mixed-tempi` by default: a constant-tempo candidate can be tried
+when it creates more square steps, even if some notes still need non-square
+turns. Use `--no-mixed-tempi` to isolate the geometry changes. The experiment
+writes to `output/section-search-straight-handoffs/` unless `--out-dir` is set.
+
+```powershell
+py -3.12 scripts/section_search.py --ticks data/ticks/first-town.txt --bpm 170 --policies greedy --budget 8 --stroke-lookahead --diverse-handoffs --price-tiny-loops --keep-ring-windows
+```

@@ -1,0 +1,33 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+output/
+/*.log
+
+# Curated charts and downloaded archives are local data, not source.
+downloads/
+data/good/
+data/bad/
+data/rejected/
+data/_aborted_run1/
+data/*.jsonl
+models/
+
+# Research inputs and derived datasets are not distributed with the source.
+# They may contain third-party charts, audio-derived timings or training data
+# whose redistribution rights have not been established.
+data/classic/
+data/dagger/
+data/policy/
+data/policy256/
+data/policy384/
+data/ticks/
+data/corpus_stats.json
+examples/*.adofai
+scripts/layout_review.html
+
+# Provenance must survive deleting the source archives, so it is tracked.
+!data/provenance.jsonl
+!data/event_inventory.jsonl
