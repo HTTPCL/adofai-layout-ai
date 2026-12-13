@@ -19,7 +19,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[section-layout]"
 ```
 
-BDG 插件导出说明见 <https://github.com/HTTPCL/bdg_plugin_adofai_layout_ai>。插件使用本机安装的 CLI，不会下载代码或复制音频；同刻踩点会生成顺序伪押，需另行在 ADOFAI 中检查砖面。
+BDG 插件导出说明见 <https://github.com/beat-data-generator/bdg_plugin_adofai_layout_ai>。插件使用本机安装的 CLI，不会下载代码或复制音频；同刻踩点会生成顺序伪押，需另行在 ADOFAI 中检查砖面。
 
 测试额外需要 pytest；某些训练、绘图、GPU 或 Transformer 实验还需要项目没有统一声明的开发依赖。请针对具体脚本核对，不建议把整个研究环境当作最小用户安装要求。
 

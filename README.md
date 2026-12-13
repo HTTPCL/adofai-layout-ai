@@ -12,7 +12,7 @@
 - [常用工作流与命令](docs/WORKFLOWS.zh-CN.md)：安装、演示、从拍点生成、数据训练、MCP 和验证。
 - [插件化可行性评估](docs/PLUGIN_DESIGN.zh-CN.md)：适合的扩展点、建议接口、安全边界和实施阶段。
 - [文档索引](docs/README.md)：全部文档、研究记录和仓库结构。
-- [BDG 导出插件](https://github.com/HTTPCL/bdg_plugin_adofai_layout_ai)：从 Beat Data Generator 导出 ADOFAI 谱面，含顺序伪多押说明。
+- [BDG 导出插件](https://github.com/beat-data-generator/bdg_plugin_adofai_layout_ai)：从 Beat Data Generator 导出 ADOFAI 谱面，含顺序伪多押说明。
 - [数据目录说明](data/README.md)：本地谱面数据的导入与训练流程。
 - [时间戳示例说明](examples/README.md)：示例输入格式。
 - [排序器设计记录](docs/superpowers/specs/2026-12-06-small-layout-ranker-design.md)：一项实验模型的设计与晋级条件。
@@ -29,7 +29,7 @@
 | 数据导入、清理和训练 | `import-archive`、`curate`、`ingest`、`train` | 仅处理你有权使用的本地谱面 |
 | 个人偏好与 MCP | `ab`、`personalize`、可选 MCP server | 人工 A/B 选择、个人排序模型和 MCP 工具 |
 | 实验级整谱搜索 | `scripts/section_search.py` 等 | 研发脚本；参数/依赖/效果不保证稳定 |
-| BDG 配套导出 | [bdg_plugin_adofai_layout_ai](https://github.com/HTTPCL/bdg_plugin_adofai_layout_ai) | 独立 BDG API v2 插件；本机 CLI；顺序伪押，不是同时按键 |
+| BDG 配套导出 | [bdg_plugin_adofai_layout_ai](https://github.com/beat-data-generator/bdg_plugin_adofai_layout_ai) | 独立 BDG API v2 插件；本机 CLI；顺序伪押，不是同时按键 |
 
 可执行命令以安装后的 `adofai-layout --help` 为准。当前公开 CLI 是核心包入口；脚本不是一个稳定的通用插件 API。
 

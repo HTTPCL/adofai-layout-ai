@@ -13,7 +13,7 @@
 
 ## BDG 配套导出
 
-- 插件仓库：<https://github.com/HTTPCL/bdg_plugin_adofai_layout_ai>（暂存于个人账号，计划转移至 `beat-data-generator` 组织；GitHub 会重定向旧链接）
+- 插件仓库：<https://github.com/beat-data-generator/bdg_plugin_adofai_layout_ai>
 - 设计与实现计划：[设计说明](superpowers/specs/2026-12-11-bdg-pseudo-multipress-export-design.md) · [实现计划](superpowers/plans/2026-12-11-bdg-pseudo-multipress-export.md)
 - 本仓库提供 `adofai-layout bdg-export` 后端命令；插件本身在组织仓库中独立维护。
 
